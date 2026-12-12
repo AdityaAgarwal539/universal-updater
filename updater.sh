@@ -1,199 +1,852 @@
 #!/bin/bash
+# Compatible with the Bash 3.2 shipped on macOS.
+set -o pipefail
 
-# This script automatically detects and updates packages from various package managers.
+usage() {
+  cat <<'HELP'
+Usage: updater.sh [update] [--only STEP] [--disable STEP] [--dry-run] [--show-skipped]
+       updater.sh install [--manager NAME] [--dry-run] PACKAGE...
+       updater.sh search [--manager NAME] QUERY...
+       updater.sh list
 
-# Function to print messages
-print_message() {
-  echo "----------------------------------------"
-  echo "$1"
-  echo "----------------------------------------"
+Use list to see the update steps on this platform. Install and search check the
+available package catalogs. Choose a numbered entry when there are alternatives.
+Cancelling the install menu offers a separate language-registry search.
+Update also accepts --repo PATH, --conda-env NAME, --remote HOST, --retry,
+--cleanup (supported caches), --check-firmware (report available firmware),
+--pre-hook FILE, --post-hook FILE, and --config FILE. Selectors are repeatable.
+--manager STEP is also accepted for a targeted update.
+HELP
 }
 
-# Create Timeshift snapshot if available
-create_timeshift_snapshot(){
-  command -v timeshift &>/dev/null || return 1
-  print_message "Timeshift detected."
-  read -rp "Create Timeshift snapshot before upgrading? [Y/n]: " ans
-  ans=${ans:-Y}
-  if [[ "$ans" =~ ^[Yy] ]]; then
-    print_message "Creating Timeshift snapshot..."
-    if [[ "$EUID" -eq 0 ]]; then
-      timeshift --create --comments "Pre-upgrade snapshot" --tags D
+error() { printf '%s\n' "$*" >&2; }
+has() { command -v "$1" >/dev/null 2>&1; }
+
+run() {
+  if ((dry_run)); then
+    printf '  %q' "$1"
+    shift
+    printf ' %q' "$@"
+    printf '\n'
+  else
+    "$@"
+  fi
+}
+
+as_root() {
+  if ((EUID == 0)); then
+    run "$@"
+  elif ((dry_run)) || has sudo; then
+    run sudo "$@"
+  else
+    error "Administrator access is required for $1. Install sudo or run as root."
+    return 1
+  fi
+}
+
+as_user() {
+  if ((EUID == 0)) && [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]]; then
+    run sudo -H -u "$SUDO_USER" -- "$@"
+  else
+    run "$@"
+  fi
+}
+
+available() {
+  case "$1" in
+  apt) has "$apt_cmd" ;;
+  aur) [[ -n $aur_helper ]] ;;
+  paru | yay | brew)
+    has "$1" && { ((EUID != 0)) || [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]]; }
+    ;;
+  cargo) ((EUID != 0)) && has cargo && has cargo-install-update ;;
+  git) ((EUID != 0 && ${#repos[@]} > 0)) && has git ;;
+  remote) ((EUID != 0 && ${#remotes[@]} > 0)) && has ssh ;;
+  oh-my-zsh) ((EUID != 0)) && has git && [[ -e ${ZSH:-$HOME/.oh-my-zsh}/.git ]] ;;
+  tpm) ((EUID != 0)) && [[ -x ${TMUX_PLUGIN_MANAGER_PATH:-$HOME/.tmux/plugins}/tpm/bin/update_plugins ]] ;;
+  nix | rustup | pipx | uv | conda | npm | pnpm | yarn | bun | gem | dotnet | composer | mise | gh | code | code-insiders | codium | nvim | vim | emacs | gext | docker | podman | tldr | mas)
+    ((EUID != 0)) && has "$1"
+    ;;
+  *) has "$1" ;;
+  esac
+}
+
+install_manager_available() {
+  case "$1" in
+  cargo | pip | pip3) ((EUID != 0)) && has "$1" ;;
+  *) available "$1" ;;
+  esac
+}
+
+zypper_transaction() {
+  local status=0
+  as_root zypper "$@" || status=$?
+  case "$status" in
+  102) printf 'zypper finished and recommends a reboot.\n' ;;
+  103)
+    error 'zypper was updated. Rerun the command to finish.'
+    return 1
+    ;;
+  *) return "$status" ;;
+  esac
+}
+
+install_packages() {
+  local manager=$1 package
+  shift
+  case "$manager" in
+  apt) as_root "$apt_cmd" --no-remove install "$@" ;;
+  dnf | yum) as_root "$manager" install "$@" ;;
+  zypper) zypper_transaction install "$@" ;;
+  apk) as_root apk add "$@" ;;
+  emerge) as_root emerge --ask "$@" ;;
+  pacman) as_root pacman -S --needed "$@" ;;
+  aur) as_user "$aur_helper" -S --needed --aur "$@" ;;
+  paru | yay) as_user "$manager" -S --needed "$@" ;;
+  brew) as_user brew install "$@" ;;
+  port) as_root port install "$@" ;;
+  mas) run mas install "$@" ;;
+  npm) run npm install --global "$@" ;;
+  cargo | dotnet)
+    for package in "$@"; do
+      if [[ $manager == cargo ]]; then
+        run cargo install "$package" || return 1
+      else run dotnet tool install --global "$package" || return 1; fi
+    done
+    ;;
+  gem) run gem install --user-install "$@" ;;
+  conda) run conda install "$@" ;;
+  composer) run composer global require "$@" ;;
+  pip | pip3)
+    if [[ -n ${VIRTUAL_ENV:-} ]]; then
+      run "$manager" install "$@"
+    else run "$manager" install --user "$@"; fi
+    ;;
+  nix)
+    if [[ -e ${NIX_PROFILE:-$HOME/.nix-profile}/manifest.nix ]]; then
+      run nix-env -f '<nixpkgs>' -iA "$@"
     else
-      sudo timeshift --create --comments "Pre-upgrade snapshot" --tags D
+      local -a refs
+      refs=()
+      for package in "$@"; do refs+=("nixpkgs#$package"); done
+      run nix --extra-experimental-features 'nix-command flakes' profile install "${refs[@]}"
     fi
+    ;;
+  flatpak | snap)
+    for package in "$@"; do
+      if [[ $manager == flatpak ]]; then
+        as_user flatpak install "$package" || return 1
+      else
+        as_root snap install "$package" || return 1
+      fi
+    done
+    ;;
+  esac
+}
+
+# Catalog records are an installable ID and an optional tab-separated display name.
+catalog() (
+  set -o pipefail
+  export LC_ALL=C
+  local manager=$1 term=$2 pattern output status=0
+  # The input alphabet is validated by main. Quote the remaining ERE operators.
+  pattern=${term//./\\.}
+  pattern=${pattern//+/\\+}
+  case "$manager" in
+  apt) apt-cache search "$pattern" | awk '/ - / {print $1}' ;;
+  snap) snap find "$term" | awk 'NR>1 && NF>=4 {print $1}' ;;
+  flatpak) as_user flatpak search --columns=application:full,name:full "$term" |
+    awk '$1 ~ /^[[:alnum:]_-]+[.][[:alnum:]_.-]+[.][[:alnum:]_.-]+$/ {
+                id=$1; sub(/^[[:space:]]*[^[:space:]]+[[:space:]]*/, ""); print id "\t" $0
+            }' ;;
+  brew)
+    output=$(as_user brew search "$term" 2>&1) || status=$?
+    if ((status)); then
+      case "$output" in *'No formulae or casks found for '* | *'No formula or cask found for '*) return 0 ;; esac
+      error "$output"
+      return "$status"
+    fi
+    printf '%s\n' "$output" | awk '!/^==>/ && NF {for (i=1;i<=NF;i++) print $i}'
+    ;;
+  pacman | aur | paru | yay)
+    if [[ $manager == aur ]]; then
+      output=$(as_user "$aur_helper" -Ssq --aur "$term" 2>&1) || status=$?
+    else
+      output=$(as_user "$manager" -Ssq "$pattern" 2>&1) || status=$?
+    fi
+    if ((status == 1)) && [[ -z $output ]]; then return 0; fi
+    ((status == 0)) || {
+      error "$output"
+      return "$status"
+    }
+    printf '%s\n' "$output"
+    ;;
+  apk) apk search --quiet "*$term*" ;;
+  dnf | yum)
+    output=$("$manager" -q list "*$term*" 2>&1) || status=$?
+    if ((status)); then
+      case "$output" in *'No matching Packages to list'* | *'No matching packages to list'*) return 0 ;; esac
+      error "$output"
+      return "$status"
+    fi
+    printf '%s\n' "$output" | awk -v q="$term" 'NF>=2 && $1 ~ /[.][[:alnum:]_]+$/ {
+                id=$1; sub(/[.][^.]+$/, "", id); print (q==$1 ? $1 : id)
+            }'
+    ;;
+  zypper)
+    output=$(zypper --non-interactive search --type package "$term") || status=$?
+    ((status == 104)) && return 0
+    ((status == 0)) || return "$status"
+    printf '%s\n' "$output" | awk -F '|' 'NF>=4 {
+                gsub(/^ +| +$/, "", $2); gsub(/^ +| +$/, "", $NF); if ($NF=="package") print $2
+            }'
+    ;;
+  emerge) emerge --color=n --search "$term" | awk '$1=="*" && $2 ~ /\// {print $2}' ;;
+  port) port -q search --name --line --glob "*$term*" | awk '{print $1}' ;;
+  mas) mas search "$term" | awk '$1 ~ /^[0-9]+$/ {
+            id=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); sub(/[[:space:]]+\([^()]*\)[[:space:]]*$/, "")
+            print id "\t" $0
+        }' ;;
+  nix)
+    if [[ -e ${NIX_PROFILE:-$HOME/.nix-profile}/manifest.nix ]]; then
+      nix-env -f '<nixpkgs>' -qaP ".*$pattern.*" | awk 'NF >= 2 {print $1}'
+    else
+      nix --extra-experimental-features 'nix-command flakes' search nixpkgs "$pattern" |
+        awk '$1=="*" && $2 ~ /^(legacyPackages|packages)\./ {
+                        sub(/^[^.]+\.[^.]+\./, "", $2); print $2
+                    }'
+    fi
+    ;;
+  npm) npm search --parseable --searchlimit=250 -- "$term" | awk -F '\t' 'NF>=2 {print $1}' ;;
+  cargo) cargo search --limit 100 -- "$term" | awk '$2=="=" && $3 ~ /^"/ {print $1}' ;;
+  gem) gem search --remote "$pattern" | awk '$2 ~ /^\(/ {print $1}' ;;
+  composer) composer global search --no-ansi "$term" | awk '$1 ~ /^[[:alnum:]_.-]+\/[[:alnum:]_.-]+$/ {print $1}' ;;
+  dotnet) DOTNET_NOLOGO=1 DOTNET_CLI_UI_LANGUAGE=en dotnet tool search "$term" |
+    awk '/^[-[:space:]]+$/ {rows=1; next} rows && NF>=3 {print $1}' ;;
+  conda) conda search "*$term*" | awk '!/^#/ && NF>=4 && $2 ~ /^[0-9]/ {print $1}' ;;
+  pip | pip3)
+    # PyPI provides exact lookups through pip, but has no pip keyword-search API.
+    [[ $term =~ ^[[:alnum:]][[:alnum:]_.-]*$ ]] || return 0
+    output=$(PIP_NO_INPUT=1 "$manager" --disable-pip-version-check index versions "$term" 2>&1) || status=$?
+    if ((status)); then
+      if [[ $output == *'No matching distribution found'* && $output != *'WARNING:'* ]]; then return 0; fi
+      error "$output"
+      return "$status"
+    fi
+    printf '%s\n' "$output" | awk '$2 ~ /^\(/ {print $1; exit}'
+    ;;
+  esac
+)
+
+package_id() { [[ $1 =~ ^([[:alnum:]]|@[[:alnum:]_.-]+/)[[:alnum:]@+._:/-]*$ ]]; }
+
+# Retain catalog keyword and description hits after literal name and ID matches.
+rank_matches() {
+  LC_ALL=C awk -F '\t' -v term="$1" '
+        BEGIN { q=tolower(term) }
+        $1 ~ /^([[:alnum:]]|@[[:alnum:]_.-]+\/)[[:alnum:]@+._:\/-]*$/ {
+            name=$2; gsub(/[[:cntrl:]]/, "", name); sub(/[[:space:]]+$/, "", name)
+            id=tolower($1); title=tolower(name)
+            if (id==q || title==q) rank=0
+            else if (index(id,q)==1 || index(title,q)==1) rank=1
+            else if (index(id,q) || index(title,q)) rank=2
+            else rank=3
+            print rank "\t" $1 "\t" name
+        }'
+}
+
+# Return the choice in two variables owned by the caller. Prompts never become package IDs.
+choose_package() {
+  local term=$1 allow_exact=$2 source source_index rank id name results answer n i start=0 complete=1
+  shift 2
+  local -a sources rows ids owners names
+  sources=("$@")
+  rows=()
+  ids=()
+  owners=()
+  names=()
+  for ((source_index = 0; source_index < ${#sources[@]}; source_index++)); do
+    source=${sources[source_index]}
+    if ((${#sources[@]} > 1)); then printf "Searching %s for '%s'...\n" "$source" "$term" >&2; fi
+    if ! results=$(catalog "$source" "$term" | rank_matches "$term"); then
+      error "Could not search the $source catalog."
+      complete=0
+      continue
+    fi
+    while IFS=$'\t' read -r rank id name; do
+      [[ -n $id ]] || continue
+      rows+=("$rank"$'\t'"$source_index"$'\t'"$id"$'\t'"$name")
+    done <<<"$results"
+  done
+  if ((${#rows[@]} == 0)); then
+    if ((complete)); then
+      error "No matches for '$term' in ${sources[*]}."
+    else error "Search incomplete for '$term'; no results available."; fi
+    return 1
+  fi
+  # Break relevance ties using configured source priority, then package ID.
+  results=$(printf '%s\n' "${rows[@]}" | LC_ALL=C sort -u -t $'\t' -k1,1n -k2,2n -k3,3) || return 1
+  while IFS=$'\t' read -r rank source_index id name; do
+    ids+=("$id")
+    owners+=("${sources[source_index]}")
+    names+=("$name")
+  done <<<"$results"
+  n=${#ids[@]}
+  if [[ $action == install && $allow_exact == 1 && $complete == 1 && $n == 1 && ${ids[0]} == "$term" && ${owners[0]} == "${sources[0]}" ]]; then
+    chosen_id=${ids[0]}
+    chosen_manager=${owners[0]}
+    return 0
+  fi
+  printf "Matches for '%s':\n" "$term"
+  # Paginate broad queries without truncating the set of selectable packages.
+  while :; do
+    for ((i = start; i < n && i < start + 20; i++)); do
+      printf '  %d) %s [%s]' "$((i + 1))" "${ids[i]}" "${owners[i]}"
+      if [[ -n ${names[i]} && ${names[i]} != "${ids[i]}" ]]; then printf '  %s' "${names[i]}"; fi
+      printf '\n'
+    done
+    if [[ $action == search ]]; then
+      start=$((start + 20))
+      ((start < n)) && continue
+      return 0
+    fi
+    printf 'Choose a number (Enter or q cancels'
+    ((i < n)) && printf ', n shows more'
+    printf '): '
+    IFS= read -r answer || {
+      error 'No selection received.'
+      return 1
+    }
+    case "$answer" in
+    '' | q | Q | 0) return 3 ;; # The user explicitly cancelled this menu.
+    n | N)
+      if ((i < n)); then start=$i; fi
+      continue
+      ;;
+    esac
+    if [[ $answer =~ ^[1-9][0-9]{0,7}$ ]] && ((answer <= i)); then
+      chosen_id=${ids[answer - 1]}
+      chosen_manager=${owners[answer - 1]}
+      return 0
+    fi
+    error 'Enter one of the displayed numbers.'
+  done
+}
+
+resolve_name() {
+  local term=$1 status=0 answer
+  choose_package "$term" 1 "${sources[@]}" || status=$?
+  ((status == 3)) || return "$status"
+  if [[ -z $manager ]] && ((${#registry_sources[@]})); then
+    printf "Search language registries for '%s' (%s)? [y/N] " "$term" "${registry_sources[*]}"
+    if IFS= read -r answer; then
+      case "$answer" in
+      y | Y | [Yy][Ee][Ss])
+        status=0
+        choose_package "$term" 0 "${registry_sources[@]}" || status=$?
+        ((status == 3)) || return "$status"
+        ;;
+      esac
+    fi
+  fi
+  error 'Installation cancelled.'
+  return 1
+}
+
+resolve_install() {
+  local primary=${sources[0]} term chosen_id chosen_manager i start apt_refreshed=0
+  local -a ids managers
+  ids=()
+  managers=()
+  if [[ $action == install && $primary == apt && ${#sources[@]} == 1 ]]; then
+    as_root "$apt_cmd" update || return 1
+    apt_refreshed=1
+  fi
+  for term in "$@"; do
+    chosen_id=$term
+    chosen_manager=$primary
+    if ((dry_run)); then
+      printf 'Preview assumes the supplied ID "%s". Use search to see catalog matches.\n' "$term"
+    elif [[ $action == install && ($term == */* || $term == *:*) && (-n $manager || ${#sources[@]} == 1) ]]; then
+      : # Pass a qualified native spec through when its destination is known.
+    else
+      resolve_name "$term" || return 1
+    fi
+    ids+=("$chosen_id")
+    managers+=("$chosen_manager")
+  done
+  [[ $action == search ]] && return 0
+  start=0
+  while ((start < ${#ids[@]})); do
+    i=$((start + 1))
+    while ((i < ${#ids[@]})) && [[ ${managers[i]} == "${managers[start]}" ]]; do i=$((i + 1)); done
+    printf 'Installing with %s\n' "${managers[start]}"
+    if [[ ${managers[start]} == apt && $apt_refreshed == 0 ]]; then
+      as_root "$apt_cmd" update || return 1
+      apt_refreshed=1
+    fi
+    install_packages "${managers[start]}" "${ids[@]:start:i-start}" || return 1
+    start=$i
+  done
+}
+
+# Each step owns one tool or one kind of user data.
+update_images() {
+  local runtime=$1 listing image digest failed=0
+  if ((dry_run)); then
+    run "$runtime" image ls --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}'
+    printf '  Pull each tagged image that has a registry digest.\n'
+    return 0
+  fi
+  listing=$("$runtime" image ls --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' | sort -u) || return 1
+  while read -r image digest; do
+    [[ $digest == sha256:* && $image != *'<none>'* && $image != -* && -n $image ]] || continue
+    run "$runtime" pull "$image" || failed=1
+  done <<<"$listing"
+  return "$failed"
+}
+
+update_repos() {
+  local path failed=0
+  for path in "$@"; do
+    run git -C "$path" pull --ff-only || failed=1
+  done
+  return "$failed"
+}
+
+update_shell_plugins() {
+  local path base=${ZSH:-$HOME/.oh-my-zsh} failed=0
+  local custom=${ZSH_CUSTOM:-$base/custom}
+  for path in "$base" "$custom"/plugins/* "$custom"/themes/*; do
+    [[ -e $path/.git ]] || continue
+    update_repos "$path" || failed=1
+  done
+  return "$failed"
+}
+
+update_conda() {
+  local name failed=0
+  if ((${#conda_envs[@]} == 0)); then
+    run conda update --all
     return $?
   fi
-  print_message "Skipping Timeshift snapshot as requested."
+  for name in "${conda_envs[@]}"; do
+    run conda update --name "$name" --all || failed=1
+  done
+  return "$failed"
+}
+
+update_remotes() {
+  local host failed=0
+  for host in "${remotes[@]}"; do
+    if [[ -t 0 ]]; then
+      run ssh -t -- "$host" universal-updater update
+    else
+      run ssh -o BatchMode=yes -- "$host" universal-updater update
+    fi || failed=1
+  done
+  return "$failed"
+}
+
+fwupd() {
+  local status=0
+  as_root fwupdmgr "$1" || status=$?
+  # fwupd returns 2 when the command succeeded and had nothing to do.
+  if ((status == 2)); then return 0; fi
+  return "$status"
+}
+
+update_manager() {
+  case "$1" in
+  apt) as_root "$apt_cmd" update && as_root "$apt_cmd" upgrade -y ;;
+  snap) as_root snap refresh ;;
+  flatpak) as_user flatpak update -y ;;
+  pacman) as_root pacman -Syu --noconfirm ;;
+  paru | yay) as_user "$1" -Syu --noconfirm ;;
+  dnf) as_root dnf upgrade -y ;;
+  yum) as_root yum update -y ;;
+  zypper) as_root zypper refresh && zypper_transaction --non-interactive update ;;
+  emerge) as_root emerge --sync && as_root emerge -uDN --ask=n @world ;;
+  apk) as_root apk update && as_root apk upgrade ;;
+  fwupdmgr)
+    fwupd refresh || return 1
+    if ((check_firmware)); then fwupd get-updates; else fwupd update; fi
+    ;;
+  brew) as_user brew update && as_user brew upgrade ;;
+  softwareupdate) as_root softwareupdate --install --all ;;
+  port) as_root port selfupdate && as_root port upgrade outdated ;;
+  mas) run mas upgrade ;;
+  nix)
+    if [[ -e ${NIX_PROFILE:-$HOME/.nix-profile}/manifest.nix ]]; then
+      run nix-env -u
+    else run nix --extra-experimental-features 'nix-command flakes' profile upgrade --all; fi
+    ;;
+  rustup) run rustup update ;;
+  cargo) run cargo install-update -a ;;
+  pipx) run pipx upgrade-all ;;
+  uv) run uv tool upgrade --all ;;
+  conda) update_conda ;;
+  npm) run npm update --global ;;
+  pnpm) run pnpm update --global ;;
+  yarn)
+    if ((dry_run)); then
+      printf '  Yarn Classic: yarn global upgrade\n'
+      return 0
+    fi
+    local version
+    version=$(yarn --version) || return 1
+    if [[ $version == 1.* ]]; then
+      run yarn global upgrade
+    else printf 'Skipping global packages (Yarn Classic only).\n'; fi
+    ;;
+  bun) run bun update --global ;;
+  gem) run gem update ;;
+  dotnet) run dotnet tool update --global --all ;;
+  composer) run composer global update ;;
+  mise) run mise upgrade ;;
+  gh) run gh extension upgrade --all ;;
+  code | code-insiders | codium) run "$1" --update-extensions ;;
+  nvim) run nvim --headless '+execute exists(":Lazy")==2 ? "Lazy! update" : exists(":PlugUpdate")==2 ? "PlugUpdate!" : "echo 0"' '+qa!' ;;
+  vim)
+    local vimrc features
+    for vimrc in "$HOME/.vimrc" "$HOME/.vim/vimrc" "${XDG_CONFIG_HOME:-$HOME/.config}/vim/vimrc"; do
+      if [[ -r $vimrc ]]; then
+        if ((! dry_run)); then
+          features=$(vim --version) || return 1
+          if [[ $features =~ (^|[[:space:]])-eval([[:space:]]|$) ]]; then
+            printf 'Skipping vim-plug (this Vim build lacks +eval).\n'
+            return 0
+          fi
+        fi
+        run vim -Nu "$vimrc" -es '+execute exists(":PlugUpdate")==2 ? "PlugUpdate!" : "echo 0"' '+qa!'
+        return $?
+      fi
+    done
+    printf 'Skipping vim-plug (no user Vim configuration found).\n'
+    ;;
+  emacs) run emacs --batch --load package --funcall package-initialize --funcall package-refresh-contents --funcall package-upgrade-all ;;
+  oh-my-zsh) update_shell_plugins ;;
+  tpm) run "${TMUX_PLUGIN_MANAGER_PATH:-$HOME/.tmux/plugins}/tpm/bin/update_plugins" all ;;
+  gext) run gext update ;;
+  docker | podman) update_images "$1" ;;
+  git) update_repos "${repos[@]}" ;;
+  freshclam) as_root freshclam ;;
+  tldr) run tldr --update ;;
+  remote) update_remotes ;;
+  esac
+}
+
+clean_cache() {
+  case "$1" in
+  apt) as_root "$apt_cmd" autoclean ;;
+  dnf | yum) as_root "$1" clean packages ;;
+  zypper) as_root zypper clean ;;
+  brew) as_user brew cleanup ;;
+  uv) run uv cache prune ;;
+  pnpm) run pnpm store prune ;;
+  esac
+}
+
+offer_snapshot() {
+  local answer
+  has timeshift || return 0
+  if ((dry_run)); then
+    printf 'Optional Timeshift snapshot (interactive runs):\n'
+    as_root timeshift --create --comments 'Pre-upgrade snapshot' --tags D
+  elif [[ -t 0 ]]; then
+    read -r -p 'Create a Timeshift snapshot before updating? [Y/n] ' answer || return 0
+    case "$answer" in
+    '' | [Yy]*) as_root timeshift --create --comments 'Pre-upgrade snapshot' --tags D ||
+      error 'Timeshift snapshot failed. Continuing with updates.' ;;
+    esac
+  fi
+}
+
+contains() {
+  local value=$1 item
+  shift
+  for item in "$@"; do [[ $item != "$value" ]] || return 0; done
+  return 1
+}
+
+add_setting() {
+  local key=$1 value=$2
+  [[ -n $value && $value != -* ]] || {
+    error "Missing value for $key."
+    return 2
+  }
+  case "$key" in
+  only) only+=("$value") ;;
+  disable) disabled+=("$value") ;;
+  repo) repos+=("$value") ;;
+  conda-env) conda_envs+=("$value") ;;
+  remote)
+    [[ $value =~ ^([[:alnum:]_.-]+@)?[[:alnum:]][[:alnum:]._-]*$ ]] ||
+      {
+        error "Invalid SSH host: $value"
+        return 2
+      }
+    remotes+=("$value")
+    ;;
+  pre-hook | post-hook)
+    [[ $value == /* && -f $value && -x $value ]] ||
+      {
+        error "A hook must be an absolute executable file: $value"
+        return 2
+      }
+    if [[ $key == pre-hook ]]; then pre_hooks+=("$value"); else post_hooks+=("$value"); fi
+    ;;
+  *)
+    error "Unknown setting: $key"
+    return 2
+    ;;
+  esac
+}
+
+read_config() {
+  local line
+  [[ -f $1 && -r $1 ]] || {
+    error "Cannot read config: $1"
+    return 2
+  }
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    case "$line" in '' | '#'*) continue ;; *=*) add_setting "${line%%=*}" "${line#*=}" || return 2 ;;
+    *)
+      error "Expected key=value in $1"
+      return 2
+      ;;
+    esac
+  done <"$1"
+}
+
+main() {
+  local action=update manager='' dry_run=0 show_skipped=0 retry=0 cleanup=0 check_firmware=0
+  local os candidate package apt_cmd=apt-get aur_helper=''
+  local hook scope=0 arch_selected=0 reply
+  local -a installers sources registries registry_sources update_order selected packages failed only disabled repos conda_envs remotes pre_hooks post_hooks
+  installers=()
+  sources=()
+  registry_sources=()
+  update_order=()
+  selected=()
+  packages=()
+  failed=()
+  only=()
+  disabled=()
+  repos=()
+  conda_envs=()
+  remotes=()
+  pre_hooks=()
+  post_hooks=()
+  case "${1:-}" in
+  update | install | search | list)
+    action=$1
+    shift
+    ;;
+  '' | --* | -h) ;;
+  *)
+    error "Unknown command: $1"
+    return 2
+    ;;
+  esac
+  while (($#)); do
+    case "$1" in
+    -h | --help)
+      usage
+      return 0
+      ;;
+    --dry-run) dry_run=1 ;;
+    --show-skipped) show_skipped=1 ;;
+    --retry) retry=1 ;;
+    --cleanup)
+      cleanup=1
+      scope=1
+      ;;
+    --check-firmware)
+      check_firmware=1
+      scope=1
+      ;;
+    --manager)
+      [[ -z $manager && -n ${2:-} && $2 != -* ]] || {
+        error 'Supply one manager.'
+        return 2
+      }
+      manager=$2
+      shift
+      ;;
+    --only | --disable | --repo | --conda-env | --remote | --pre-hook | --post-hook)
+      add_setting "${1#--}" "${2:-}" || return 2
+      scope=1
+      shift
+      ;;
+    --config)
+      read_config "${2:-}" || return 2
+      scope=1
+      shift
+      ;;
+    -*)
+      error "Unknown option: $1"
+      return 2
+      ;;
+    *) packages+=("$1") ;;
+    esac
+    shift
+  done
+  if [[ $action == install || $action == search ]]; then
+    ((${#packages[@]})) || {
+      error "$action requires a package name."
+      return 2
+    }
+    ((! scope && ! show_skipped && ! retry)) || {
+      error 'Update options require the update command.'
+      return 2
+    }
+    [[ $action != search || $dry_run == 0 ]] || {
+      error 'Search is already read-only.'
+      return 2
+    }
+    for package in "${packages[@]}"; do
+      if ! package_id "$package" && ! [[ $package =~ ^[[:alnum:]][[:alnum:]\ ._+-]*[[:alnum:]]$ ]]; then
+        error "Invalid package name: $package"
+        return 2
+      fi
+    done
+  elif ((${#packages[@]})); then
+    error "$action takes no package names."
+    return 2
+  fi
+
+  os=$(uname -s) || return 1
+  case "$os" in
+  Linux)
+    has apt-get || apt_cmd=apt
+    installers=(apt dnf yum zypper pacman apk emerge aur flatpak snap brew nix)
+    update_order=(paru yay pacman apt snap flatpak dnf yum zypper emerge apk fwupdmgr gext)
+    ;;
+  Darwin)
+    installers=(brew port mas nix)
+    update_order=(brew port mas softwareupdate)
+    ;;
+  *)
+    error "The Bash entry point supports Linux and macOS."
+    return 1
+    ;;
+  esac
+  update_order+=(nix rustup cargo pipx uv conda npm pnpm yarn bun gem dotnet composer
+    mise gh code code-insiders codium nvim vim emacs oh-my-zsh tpm
+    docker podman git freshclam tldr remote)
+
+  if [[ $action == install || $action == search ]]; then
+    registries=(npm cargo gem conda composer dotnet)
+    if [[ $manager == pip ]] || ! has pip3; then registries+=(pip); else registries+=(pip3); fi
+    if [[ $os == Linux ]]; then
+      for candidate in paru yay; do
+        if available "$candidate"; then
+          aur_helper=$candidate
+          break
+        fi
+      done
+      # An explicitly selected helper keeps its native repo + AUR behavior.
+      case "$manager" in paru | yay) installers+=("$manager") ;; esac
+    fi
+    if [[ -n $manager ]]; then
+      contains "$manager" "${installers[@]}" "${registries[@]}" || {
+        error "Unsupported installer: $manager"
+        return 2
+      }
+      if [[ $manager == aur && -z $aur_helper ]]; then
+        error 'AUR search and installation require paru or yay on PATH for your login user.'
+        return 1
+      fi
+      install_manager_available "$manager" || {
+        error "$manager is unavailable."
+        return 1
+      }
+      sources=("$manager")
+    else
+      if [[ $os == Linux && -z $aur_helper ]] && has pacman && ((! dry_run)); then
+        error 'Skipping AUR: paru or yay must be available on PATH for your login user.'
+      fi
+      for candidate in "${installers[@]}"; do
+        install_manager_available "$candidate" && sources+=("$candidate")
+      done
+      for candidate in "${registries[@]}"; do
+        install_manager_available "$candidate" && registry_sources+=("$candidate")
+      done
+      ((${#sources[@]})) || {
+        error "No usable package manager on $os."
+        return 1
+      }
+    fi
+    resolve_install "${packages[@]}"
+    return $?
+  fi
+
+  if [[ -n $manager ]]; then only+=("$manager"); fi
+  for candidate in "${only[@]}" "${disabled[@]}"; do
+    contains "$candidate" "${update_order[@]}" || {
+      error "Unknown update step for $os: $candidate"
+      return 2
+    }
+  done
+  for candidate in "${update_order[@]}"; do
+    if [[ $action == list ]]; then
+      if available "$candidate"; then
+        printf '%-16s available\n' "$candidate"
+      else printf '%-16s unavailable\n' "$candidate"; fi || return 1
+      continue
+    fi
+    if ((${#only[@]})) && ! contains "$candidate" "${only[@]}"; then continue; fi
+    if contains "$candidate" "${disabled[@]}"; then
+      ((show_skipped)) && printf 'Skipped %s (disabled)\n' "$candidate"
+      continue
+    fi
+    if ! available "$candidate"; then
+      if contains "$candidate" "${only[@]}"; then
+        error "Requested step is unavailable: $candidate"
+        failed+=("$candidate")
+      elif ((show_skipped)); then printf 'Skipped %s (unavailable)\n' "$candidate"; fi
+      continue
+    fi
+    if ((${#only[@]} == 0)); then
+      case "$candidate" in
+      paru | yay | pacman)
+        ((arch_selected)) && continue
+        arch_selected=1
+        ;;
+      yum) contains dnf "${selected[@]}" && continue ;;
+      esac
+    fi
+    selected+=("$candidate")
+  done
+  [[ $action == list ]] && return 0
+  ((${#selected[@]})) || {
+    error "No usable update step on $os."
+    return 1
+  }
+  for hook in "${pre_hooks[@]}"; do run "$hook" || return 1; done
+  if [[ $os == Linux && ${#only[@]} == 0 ]]; then offer_snapshot; fi
+  for candidate in "${selected[@]}"; do
+    printf 'Updating with %s\n' "$candidate"
+    while :; do
+      if update_manager "$candidate"; then
+        if ((cleanup)); then clean_cache "$candidate" || failed+=("$candidate (cleanup)"); fi
+        break
+      fi
+      if ((retry)) && [[ -t 0 ]]; then
+        read -r -p "Retry $candidate? [y/N] " reply && [[ $reply == [yY] ]] && continue
+      fi
+      failed+=("$candidate")
+      break
+    done
+  done
+  for hook in "${post_hooks[@]}"; do run "$hook" || failed+=("$hook"); done
+  if ((${#failed[@]})); then
+    error "Update failed for: ${failed[*]}"
+    return 1
+  fi
   return 0
 }
 
-# --- Update and Upgrade Functions ---
-
-# APT (Debian/Ubuntu)
-update_apt() {
-  if command -v apt &>/dev/null; then
-    print_message "Updating APT packages..."
-    sudo apt update && sudo apt upgrade -y
-  fi
-}
-
-# SNAP (Various Distros)
-update_snap() {
-  if command -v snap &>/dev/null; then
-    print_message "Updating SNAP packages..."
-    sudo snap refresh
-  fi
-}
-
-# FLATPAK (Various Distros)
-update_flatpak() {
-  if command -v flatpak &>/dev/null; then
-    print_message "Updating FLATPAK packages..."
-    flatpak update -y
-  fi
-}
-
-# PACMAN (Arch Linux)- if AUR helper is absent
-update_pacman() {
-  if command -v pacman &>/dev/null; then
-    print_message "Updating PACMAN packages..."
-    sudo pacman -Syu --noconfirm
-  fi
-}
-
-# YAY (Arch Linux - AUR)
-update_yay() {
-  if command -v yay &>/dev/null; then
-    if [[ -n "$SUDO_USER" && "$EUID" -eq 0 ]]; then
-      print_message "Updating AUR packages with YAY (as $SUDO_USER)..."
-      sudo -u "$SUDO_USER" yay -Syu --noconfirm
-    elif [[ "$EUID" -ne 0 ]]; then
-      print_message "Updating AUR packages with YAY..."
-      yay -Syu --noconfirm
-    else
-      print_message "Skipping YAY (cannot determine user context)..."
-    fi
-  fi
-}
-
-# PARU (Arch Linux - AUR)
-update_paru() {
-  if command -v paru &>/dev/null; then
-    if [[ -n "$SUDO_USER" && "$EUID" -eq 0 ]]; then
-      print_message "Updating AUR packages with PARU (as $SUDO_USER)..."
-      sudo -u "$SUDO_USER" paru -Syu --noconfirm
-    elif [[ "$EUID" -ne 0 ]]; then
-      print_message "Updating AUR packages with PARU..."
-      paru -Syu --noconfirm
-    else
-      print_message "Skipping PARU (cannot determine user context)..."
-    fi
-  fi
-}
-
-
-# DNF (Fedora/RHEL)
-update_dnf() {
-  if command -v dnf &>/dev/null; then
-    print_message "Updating DNF packages..."
-    sudo dnf upgrade -y
-  fi
-}
-
-# YUM (CentOS/RHEL/Fedora - older)
-update_yum() {
-  if command -v yum &>/dev/null; then
-    print_message "Updating YUM packages..."
-    sudo yum update -y
-  fi
-}
-
-# ZYPPER (openSUSE)
-update_zypper() {
-  if command -v zypper &>/dev/null; then
-    print_message "Updating ZYPPER packages..."
-    sudo zypper refresh && sudo zypper update -y
-  fi
-}
-
-# EMERGE (Gentoo)
-update_emerge() {
-  if command -v emerge &>/dev/null; then
-    print_message "Updating EMERGE packages..."
-    sudo emerge --sync
-    sudo emerge -uDN --ask=n @world
-  fi
-}
-
-# APK (Alpine Linux)
-update_apk() {
-  if command -v apk &>/dev/null; then
-    print_message "Updating APK packages..."
-    sudo apk update && sudo apk upgrade
-  fi
-}
-# --- Firmware Update ---
-
-# FWUPD (Linux Vendor Firmware Service)
-update_firmware() {
-  if command -v fwupdmgr &>/dev/null; then
-    print_message "Checking for firmware updates..."
-    sudo fwupdmgr refresh && sudo fwupdmgr update
-  fi
-}
-
-# --- macOS Specific Updates ---
-update_macos() {
-  print_message "Starting macOS update..."
-
-  # Homebrew
-  if command -v brew &>/dev/null; then
-    print_message "Updating Homebrew packages..."
-    brew update && brew upgrade
-  fi
-
-  # App Store and System Updates
-  print_message "Checking for App Store and System updates..."
-  sudo softwareupdate -i -a --restart-required || true # --restart-required to avoid hanging
-}
-#}
-
-# --- Main Execution ---
-
-main() {
-  print_message "Starting system update..."
-
-  if [[ "$(uname)" == "Darwin" ]]; then
-    update_macos
-  else # Assume Linux
-    # Create Timeshift snapshot (non-blocking if timeshift not installed)
-    create_timeshift_snapshot || true
-
-    # System and application updates
-    # Prefers AUR helpers (paru then yay); falls back to pacman
-    if command -v paru &>/dev/null; then
-      update_paru
-    elif command -v yay &>/dev/null; then
-      update_yay
-    else
-      update_pacman
-    fi
-    update_apt
-    update_snap
-    update_flatpak
-    update_dnf
-    update_yum
-    update_zypper
-    update_emerge
-    update_apk
-
-    # Firmware updates
-    update_firmware
-  fi
-
-
-  print_message "System update complete!"
-}
-
-main
+main "$@"
