@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Optional: check for network
+if ! command -v curl >/dev/null 2>&1; then
+  echo "curl is required but not installed." >&2
+  exit 1
+fi
+
+TMPFILE="$(mktemp /tmp/update.XXXXXX.sh)"
+cleanup() { rm -f "$TMPFILE"; }
+trap cleanup EXIT
+
+# Download script to temporary file (so user can inspect if desired)
+if ! curl -fsSL -o "$TMPFILE" "https://raw.githubusercontent.com/AdityaAgarwal539/universal-updater/main/updater.sh"; then
+  echo "Download failed." >&2
+  exit 1
+fi
+
+# Show where it was saved and run with sudo
+echo "Downloaded updater to $TMPFILE"
+exec bash "$TMPFILE" "$@"
+
