@@ -4,26 +4,52 @@ set -o pipefail
 
 usage() {
     cat <<'HELP'
-Usage: updater.sh [update] [--only STEP] [--disable STEP] [--dry-run] [--show-skipped]
-       updater.sh cleanup [--only CACHE] [--disable CACHE] [--dry-run] [--show-skipped]
-       updater.sh install [--manager NAME] [--dry-run] PACKAGE...
-       updater.sh search [--manager NAME] QUERY...
-       updater.sh list [--manager NAME] [FILTER]
-       updater.sh remove [--manager NAME] [--dry-run] PACKAGE...
-       updater.sh steps
-       updater.sh help | --help | -h
+Usage: bash updater.sh [command] [options]
 
-List shows installed packages. Remove accepts a full or partial installed name.
-Use steps to see the update steps on this platform. Install and search check the
-available package catalogs. Choose a numbered entry when there are alternatives.
-Cancelling the install menu offers a separate language-registry search.
-Update also accepts --repo PATH, --conda-env NAME, --remote HOST, --retry,
---cleanup (supported caches), --check-firmware (report available firmware),
---pre-hook FILE, --post-hook FILE, and --config FILE. Selectors are repeatable.
---manager STEP is also accepted for a targeted update.
-Use cleanup on its own or update --cleanup after successful update steps.
-Global npm updates check directory permissions and request sudo when needed.
---npm-sudo explicitly selects the system npm for updates.
+Running without a command starts a full update.
+
+Package commands
+  search QUERY       Find packages by name or keyword
+  info NAME          Show package details and installed status
+  install NAME...    Install one or more packages
+  list [FILTER]      Show installed packages
+  remove NAME...     Remove installed packages by full or partial name
+
+Maintenance commands
+  steps              Show available and unavailable update steps
+  update             Run software updates
+  cleanup            Clean supported caches
+
+Help
+  help, -h, --help   Show this menu
+
+Package source
+  --manager NAME     Choose a manager for search, info, install, list or remove
+
+Preview
+  --dry-run          Preview an install, removal, update or cleanup
+
+Update and cleanup
+  --only STEP        Run a selected step. Repeat to select more
+  --disable STEP     Skip a selected step. Repeat to skip more
+  --manager STEP     Run one update or cleanup step
+  --show-skipped     Show which steps were skipped
+
+Update only
+  --cleanup          Clean each supported cache after its update succeeds
+  --retry            Offer to retry a failed step in an interactive terminal
+  --check-firmware   Check for firmware updates during the firmware step
+  --npm-sudo         Use the system npm for global updates
+
+Update targets
+  --repo PATH        Update a Git repository
+  --conda-env NAME   Update a named Conda environment
+  --remote HOST      Run updates on another machine over SSH
+
+Configuration
+  --config FILE      Load update settings from a file
+  --pre-hook FILE    Run an executable before updates
+  --post-hook FILE   Run an executable after updates
 HELP
 }
 
@@ -277,6 +303,9 @@ choose_package() {
         ids+=("$id"); owners+=("${sources[source_index]}"); names+=("$name")
     done <<< "$results"
     n=${#ids[@]}
+    if [[ $action == info && $n == 1 ]]; then
+        chosen_id=${ids[0]}; chosen_manager=${owners[0]}; return 0
+    fi
     if [[ $action == install && $allow_exact == 1 && $complete == 1 && $n == 1 && ${ids[0]} == "$term" && ${owners[0]} == "${sources[0]}" ]]; then
         chosen_id=${ids[0]}; chosen_manager=${owners[0]}; return 0
     fi
@@ -286,7 +315,7 @@ choose_package() {
         if [[ -n ${names[i]} && ${names[i]} != "${ids[i]}" ]]; then labels[i]+="  ${names[i]}"; fi
     done
     pick_row "$term" || return $?
-    if [[ $action == install ]]; then
+    if [[ $action == install || $action == info ]]; then
         chosen_id=${ids[picked_index]}; chosen_manager=${owners[picked_index]}
     fi
 }
@@ -317,6 +346,48 @@ pick_row() {
         fi
         error 'Enter one of the displayed numbers.'
     done
+}
+
+show_info() {
+    local source=$1 id=$2 inventory=$1 matches
+    [[ $source != aur ]] || inventory=$aur_helper
+    printf 'Package: %s\nSource: %s\n' "$id" "$source"
+    if matches=$(installed_records "$inventory" | awk -F '\t' -v s="$source" -v id="$id" '
+        {name=$1
+         if (s=="flatpak") {split(name,ref,"/"); name=ref[2]}
+         if (s=="apt" && index(id,":")==0) sub(/:[^:]+$/,"",name)
+         if ((s=="dnf" || s=="yum" || s=="zypper") && name!=id) sub(/[.][^.]+$/,"",name)
+         if (s=="emerge" || s=="nix") sub(/-[0-9].*$/,"",name)
+         if (tolower(name)==tolower(id) || $1==id)
+             print "Installed: yes  " $1 "  " $2 ($3 && $3!="-" ? " (" $3 ")" : "")
+        }'); then
+        printf '%s\n' "${matches:-Installed: no matching ID in this manager}"
+    else
+        printf 'Installed: unknown (inventory unavailable)\n'
+    fi
+    case "$source" in
+        apt) apt-cache policy "$id" && apt-cache show "$id" ;;
+        aur) as_user "$aur_helper" -Si --aur "$id" ;;
+        pacman|paru|yay) as_user "$source" -Si "$id" ;;
+        flatpak) as_user flatpak search --columns=application:full,name:full,description:full,version:full,branch:full,remotes:full "$id" |
+            awk -F '\t' -v id="$id" '$1==id {print "Name: " $2 "\nDescription: " $3 "\nAvailable version: " $4 "\nBranch: " $5 "\nRemotes: " $6; found=1}
+                END {if (!found) exit 1}' ;;
+        dnf|yum|zypper|snap|port) "$source" info "$id" ;;
+        apk) apk policy "$id" && apk info --description "$id" ;;
+        emerge) emerge --color=n --search "^${id#*/}$" ;;
+        brew) as_user brew info "$id" ;;
+        mas) mas lookup "$id" ;;
+        npm) npm view "$id" name version description ;;
+        gem) gem info --remote --exact "$id" ;;
+        cargo) cargo info "$id" ;;
+        conda) conda search --info "$id" ;;
+        composer) composer --no-plugins --no-scripts global show --all "$id" ;;
+        dotnet) dotnet tool search "$id" --detail ;;
+        pip|pip3) "$source" index versions "$id" ;;
+        nix) if [[ -e ${NIX_PROFILE:-$HOME/.nix-profile}/manifest.nix ]]; then
+                nix-env -f '<nixpkgs>' -qa --description -A "$id"
+             else nix --extra-experimental-features 'nix-command flakes' search "nixpkgs#$id" '^'; fi ;;
+    esac
 }
 
 resolve_name() {
@@ -825,7 +896,7 @@ main() {
     only=(); disabled=(); repos=(); conda_envs=(); remotes=(); pre_hooks=(); post_hooks=()
     case "${1:-}" in
         help) usage; return 0 ;;
-        update|cleanup|install|search|list|remove|steps) action=$1; shift ;;
+        update|cleanup|install|info|search|list|remove|steps) action=$1; shift ;;
         ''|--*|-h) ;;
         *) error "Unknown command: $1"; return 2 ;;
     esac
@@ -856,11 +927,11 @@ main() {
         esac
         shift
     done
-    if [[ $action == install || $action == search || $action == list || $action == remove ]]; then
+    if [[ $action == info || $action == install || $action == search || $action == list || $action == remove ]]; then
         [[ $action == list ]] || (( ${#packages[@]} )) || { error "$action requires a package name."; return 2; }
         if [[ $action == list ]] && (( ${#packages[@]} > 1 )); then error 'list takes one optional filter.'; return 2; fi
         (( !scope && !show_skipped && !retry )) || { error 'Update options require the update command.'; return 2; }
-        if [[ $action == search || $action == list ]] && (( dry_run )); then error "$action is read-only."; return 2; fi
+        if [[ $action == info || $action == search || $action == list ]] && (( dry_run )); then error "$action is read-only."; return 2; fi
         for package in "${packages[@]}"; do
             if ! package_id "$package" && ! [[ $package =~ ^[[:alnum:]][[:alnum:]\ ._+-]*[[:alnum:]]$ ]]; then
                 error "Invalid package name: $package"; return 2
@@ -889,7 +960,7 @@ main() {
     cleanup_order+=(brew uv conda npm pnpm yarn pip composer dotnet mise docker go ccache)
     if [[ $action == cleanup ]]; then update_order=("${cleanup_order[@]}"); fi
 
-    if [[ $action == install || $action == search || $action == list || $action == remove ]]; then
+    if [[ $action == info || $action == install || $action == search || $action == list || $action == remove ]]; then
         registries=(npm cargo gem conda composer dotnet)
         if [[ $manager == pip ]] || ! has pip3; then registries+=(pip); else registries+=(pip3); fi
         if [[ $os == Linux ]]; then
@@ -920,6 +991,14 @@ main() {
                 install_manager_available "$candidate" && registry_sources+=("$candidate")
             done
             (( ${#sources[@]} )) || { error "No usable package manager on $os."; return 1; }
+        fi
+        if [[ $action == info ]]; then
+            local chosen_id chosen_manager
+            for package in "${packages[@]}"; do
+                choose_package "$package" 0 "${sources[@]}" || return 1
+                show_info "$chosen_manager" "$chosen_id" || return 1
+            done
+            return 0
         fi
         resolve_install "${packages[@]}"; return $?
     fi
