@@ -17,7 +17,7 @@ Package commands
 
 Maintenance commands
   steps              Show available and unavailable update steps
-  update             Run software updates
+  update             Update software and running Docker Compose projects
   cleanup            Clean supported caches
 
 Help
@@ -42,6 +42,7 @@ Update only
   --npm-sudo         Use the system npm for global updates
 
 Update targets
+  --compose-file FILE  Limit Docker to one project (repeat for overrides)
   --repo PATH        Update a Git repository
   --conda-env NAME   Update a named Conda environment
   --remote HOST      Run updates on another machine over SSH
@@ -661,6 +662,111 @@ update_images() {
     return "$failed"
 }
 
+deploy_compose_services() {
+    run "${command[@]}" pull --ignore-buildable -- "${services[@]}" &&
+        run "${command[@]}" up -d --no-deps --no-build --pull never "${scales[@]}" -- "${services[@]}"
+}
+
+update_compose() {
+    local file service listing
+    local -a command services scales
+    command=(docker compose)
+    services=()
+    scales=()
+    for file in "${compose_files[@]}"; do command+=(-f "$file"); done
+    if (( dry_run )); then
+        run "${command[@]}" ps --status running --services
+        printf '  Pull running services, then run up -d --no-deps --no-build for those services.\n'
+        return 0
+    fi
+    listing=$("${command[@]}" ps --status running --services | sort -u) || return 1
+    while IFS= read -r service; do
+        [[ -n $service ]] || continue
+        services+=("$service")
+    done <<< "$listing"
+    if (( ${#services[@]} == 0 )); then
+        printf 'No running services in the selected Compose project.\n'
+        return 0
+    fi
+    deploy_compose_services
+}
+
+update_running_project() (
+    local project=$1 directory=$2 configs=$3 environment=$4 file service count
+    local -a command services scales files
+    command=(docker compose --project-name "$project" --project-directory "$directory")
+    services=()
+    scales=()
+    [[ $directory == /* && -n $configs ]] && cd -- "$directory" || {
+        error "Cannot locate Compose project $project. Check its working directory and file labels."
+        return 1
+    }
+    IFS=, read -r -a files <<< "$configs"
+    for file in "${files[@]}"; do
+        [[ -f $file && -r $file ]] || { error "Cannot read $project Compose file: $file"; return 1; }
+        command+=(-f "$file")
+    done
+    if [[ -n $environment ]]; then
+        IFS=, read -r -a files <<< "$environment"
+        for file in "${files[@]}"; do
+            [[ -f $file && -r $file ]] || { error "Cannot read $project environment file: $file"; return 1; }
+            command+=(--env-file "$file")
+        done
+    fi
+    while read -r service count; do
+        [[ $service =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && $count =~ ^[1-9][0-9]*$ ]] || return 1
+        services+=("$service")
+        scales+=(--scale "$service=$count")
+    done
+    printf 'Updating Compose project %s (%s)\n' "$project" "${services[*]}"
+    deploy_compose_services
+)
+
+update_running_compose() {
+    local format listing projects project directory configs environment replicas failed=0
+    format='{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.project.working_dir"}}|{{.Label "com.docker.compose.project.config_files"}}|{{.Label "com.docker.compose.project.environment_file"}}|{{.Label "com.docker.compose.oneoff"}}|{{.Label "com.docker.compose.service"}}'
+    if (( dry_run )); then
+        printf '  Discover running Compose projects, pull their images and run docker compose up -d for running services.\n'
+        return 0
+    fi
+    listing=$(docker ps --filter status=running --filter label=com.docker.compose.project --format "$format") || return 1
+    [[ -n $listing ]] || return 0
+    projects=$(awk -F '|' 'tolower($5)!="true" && $1!="" {print $1}' <<< "$listing" | sort -u) || return 1
+    while IFS= read -r project; do
+        [[ -n $project ]] || continue
+        # Mixed labels can indicate a partial deployment. Never guess which files to use.
+        replicas=$(awk -F '|' -v project="$project" '
+            $1==project && tolower($5)!="true" {
+                if (NF!=6 || $6=="") exit 1
+                key=$2 FS $3 FS $4
+                if (seen && key!=first) exit 1
+                first=key; seen=1; count[$6]++
+            }
+            END {for (service in count) print service, count[service]}
+        ' <<< "$listing" | sort) || {
+            error "Inconsistent Compose labels for $project. Skipping this project."
+            failed=1
+            continue
+        }
+        IFS='|' read -r directory configs environment < <(
+            awk -F '|' -v project="$project" '$1==project && tolower($5)!="true" {print $2 FS $3 FS $4; exit}' <<< "$listing"
+        )
+        update_running_project "$project" "$directory" "$configs" "$environment" <<< "$replicas" || failed=1
+    done <<< "$projects"
+    return "$failed"
+}
+
+update_docker() {
+    if (( ${#compose_files[@]} )); then
+        update_compose
+        return $?
+    fi
+    local failed=0
+    update_images docker || failed=1
+    update_running_compose || failed=1
+    return "$failed"
+}
+
 update_repos() {
     local path failed=0
     for path in "$@"; do
@@ -790,7 +896,8 @@ update_manager() {
         oh-my-zsh) update_shell_plugins ;;
         tpm) run "${TMUX_PLUGIN_MANAGER_PATH:-$HOME/.tmux/plugins}/tpm/bin/update_plugins" all ;;
         gext) run gext update ;;
-        docker|podman) update_images "$1" ;;
+        docker) update_docker ;;
+        podman) update_images podman ;;
         git) update_repos "${repos[@]}" ;;
         freshclam) as_root freshclam ;;
         tldr) run tldr --update ;;
@@ -860,6 +967,9 @@ add_setting() {
     case "$key" in
         only) only+=("$value") ;;
         disable) disabled+=("$value") ;;
+        compose-file)
+            [[ -f $value && -r $value ]] || { error "Cannot read Compose file: $value"; return 2; }
+            compose_files+=("$value") ;;
         repo) repos+=("$value") ;;
         conda-env) conda_envs+=("$value") ;;
         remote)
@@ -891,9 +1001,9 @@ main() {
     local hook scope=0 arch_selected=0 reply
     local -a cleanup_order cleaned
     cleaned=()
-    local -a installers sources registries registry_sources update_order selected packages failed only disabled repos conda_envs remotes pre_hooks post_hooks
+    local -a compose_files installers sources registries registry_sources update_order selected packages failed only disabled repos conda_envs remotes pre_hooks post_hooks
     installers=(); sources=(); registry_sources=(); update_order=(); selected=(); packages=(); failed=()
-    only=(); disabled=(); repos=(); conda_envs=(); remotes=(); pre_hooks=(); post_hooks=()
+    compose_files=(); only=(); disabled=(); repos=(); conda_envs=(); remotes=(); pre_hooks=(); post_hooks=()
     case "${1:-}" in
         help) usage; return 0 ;;
         update|cleanup|install|info|search|list|remove|steps) action=$1; shift ;;
@@ -903,7 +1013,7 @@ main() {
     while (( $# )); do
         case "$1" in
             -h|--help) usage; return 0 ;;
-            --config|--pre-hook|--post-hook|--remote|--repo|--conda-env|--retry|--cleanup|--check-firmware)
+            --config|--pre-hook|--post-hook|--remote|--compose-file|--repo|--conda-env|--retry|--cleanup|--check-firmware)
                 [[ $action != cleanup ]] || { error "$1 requires the update command."; return 2; } ;;
         esac
         case "$1" in
@@ -918,7 +1028,7 @@ main() {
             --manager)
                 [[ -z $manager && -n ${2:-} && $2 != -* ]] || { error 'Supply one manager.'; return 2; }
                 manager=$2; shift ;;
-            --only|--disable|--repo|--conda-env|--remote|--pre-hook|--post-hook)
+            --only|--disable|--compose-file|--repo|--conda-env|--remote|--pre-hook|--post-hook)
                 add_setting "${1#--}" "${2:-}" || return 2
                 scope=1; shift ;;
             --config) read_config "${2:-}" || return 2; scope=1; shift ;;
