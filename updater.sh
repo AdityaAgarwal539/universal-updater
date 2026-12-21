@@ -12,6 +12,7 @@ Package commands
   search QUERY       Find packages by name or keyword
   info NAME          Show package details and installed status
   install NAME...    Install one or more packages
+  install FILE.AppImage  Copy a local Linux AppImage into ~/AppImages
   list [FILTER]      Show installed packages
   remove NAME...     Remove installed packages by full or partial name
 
@@ -90,10 +91,67 @@ as_user() {
     fi
 }
 
+is_appimage() {
+    local file=$1 header
+    [[ -f $file && ! -L $file && -r $file && $file != *[[:cntrl:]]* ]] || return 1
+    header=$(od -An -tx1 -N11 -- "$file") || return 1
+    # ELF magic and the type 1 or type 2 AppImage marker at offset eight.
+    [[ ${header//[[:space:]]/} == 7f454c46????????41490[12] ]]
+}
+
+install_appimages() (
+    local file target temp='' name
+    local -a names
+    names=()
+    for file in "$@"; do
+        name=${file##*/}
+        [[ $name == [[:alnum:]]*.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee] ]] && is_appimage "$file" ||
+            { error "Expected a readable local AppImage: $file"; return 1; }
+        target=$appimage_dir/$name
+        if [[ -e $target || -L $target ]] || contains "$name" "${names[@]}"; then
+            error "Already present or duplicated: $target"; return 1
+        fi
+        names+=("$name")
+    done
+    run mkdir -p -- "$appimage_dir" || return 1
+    trap 'if [[ -n $temp ]]; then rm -f -- "$temp"; fi' EXIT
+    for file in "$@"; do
+        target=$appimage_dir/${file##*/}
+        if (( dry_run )); then
+            printf '  Copy %q to %q and make executable\n' "$file" "$target"
+            continue
+        fi
+        temp=$(mktemp "$appimage_dir/.install.XXXXXXXX") || return 1
+        cp -- "$file" "$temp" && is_appimage "$temp" && chmod 755 "$temp" &&
+            ln -T -- "$temp" "$target" || return 1
+        rm -- "$temp" || return 1
+        temp=''
+        printf 'Installed %s\n' "$target"
+    done
+)
+
+update_appimages() {
+    local file failed=0
+    for file in "${appimages[@]}"; do
+        if ! run appimageupdatetool --overwrite "$file"; then
+            error "Could not update $file. Check its embedded update information."
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
 available() {
     if [[ $action == cleanup && $1 == pacman ]]; then has paccache; return; fi
     if [[ $action == cleanup && $1 == pip ]]; then (( EUID != 0 )) && { has pip3 || has pip; }; return; fi
     case "$1" in
+        appimage)
+            (( EUID != 0 )) || return 1
+            if [[ $action == update || $action == steps ]]; then
+                (( ${#appimages[@]} )) && has appimageupdatetool
+            else
+                [[ $manager == appimage ]] || (( ${#appimages[@]} ))
+            fi ;;
         apt) has "$apt_cmd" ;;
         aur) [[ -n $aur_helper ]] ;;
         paru|yay|brew)
@@ -450,6 +508,10 @@ installed_records() (
     local source=$1 dry_run=0 kind path root spec
     export LC_ALL=C
     case "$source" in
+        appimage)
+            for path in "${appimages[@]}"; do
+                printf '%s\t-\tuser\n' "${path##*/}"
+            done ;;
         apt)
             dpkg-query -W -f='${db:Status-Status}\t${binary:Package}\t${Version}\n' |
                 awk -F '\t' '$1=="installed" {print $2 "\t" $3}' ;;
@@ -534,6 +596,9 @@ installed_records() (
 remove_installed() {
     local source=$1 id=$2 version=$3 scope=$4
     case "$source" in
+        appimage)
+            contains "$appimage_dir/$id" "${appimages[@]}" && is_appimage "$appimage_dir/$id" || return 1
+            run rm -- "$appimage_dir/$id" ;;
         apt) as_root "$apt_cmd" remove -- "$id" ;;
         pacman) as_root pacman -R -- "$id" ;;
         paru|yay) as_user "$source" -R -- "$id" ;;
@@ -599,7 +664,7 @@ manage_installed() {
     (( ${#owners[@]} )) || { error "No usable package manager on $os."; return 1; }
     for source in "${owners[@]}"; do
         if ! output=$(installed_records "$source" | awk -F '\t' -v m="$source" '
-            $1 ~ /^([[:alnum:]]|@[[:alnum:]_.-]+\/)[[:alnum:]@+._:\/-]*$/ {
+            m=="appimage" || $1 ~ /^([[:alnum:]]|@[[:alnum:]_.-]+\/)[[:alnum:]@+._:\/-]*$/ {
                 title=$4; gsub(/[[:cntrl:]]/,"",title)
                 print m "\t" $1 "\t" ($2!="" ? $2 : "-") "\t" ($3!="" ? $3 : "-") "\t" (title!="" ? title : "-")
             }'); then
@@ -629,7 +694,8 @@ manage_installed() {
             [[ $version == - ]] || label+="  $version"
             [[ $scope == - ]] || label+="  ($scope)"
             [[ $title == - ]] || label+="  $title"
-            if [[ $action == list ]]; then printf '%s\n' "$label"; continue; fi
+            if [[ $action == info ]]; then printf '%s  Installed at %s/%s\n' "$label" "$appimage_dir" "$id"; continue; fi
+            if [[ $action == list || $action == search ]]; then printf '%s\n' "$label"; continue; fi
             labels+=("$label"); rows+=("$owner"$'\t'"$id"$'\t'"$version"$'\t'"$scope")
         done <<< "$matches"
         [[ $action == remove ]] || return "$incomplete"
@@ -837,6 +903,7 @@ fwupd() {
 
 update_manager() {
     case "$1" in
+        appimage) update_appimages ;;
         apt) as_root "$apt_cmd" update && as_root "$apt_cmd" upgrade -y ;;
         snap) as_root snap refresh ;;
         flatpak) as_user flatpak update -y ;;
@@ -1001,6 +1068,9 @@ main() {
     local hook scope=0 arch_selected=0 reply
     local -a cleanup_order cleaned
     cleaned=()
+    local appimage_dir="$HOME/AppImages" file local_images=0
+    local -a appimages
+    appimages=()
     local -a compose_files installers sources registries registry_sources update_order selected packages failed only disabled repos conda_envs remotes pre_hooks post_hooks
     installers=(); sources=(); registry_sources=(); update_order=(); selected=(); packages=(); failed=()
     compose_files=(); only=(); disabled=(); repos=(); conda_envs=(); remotes=(); pre_hooks=(); post_hooks=()
@@ -1043,6 +1113,10 @@ main() {
         (( !scope && !show_skipped && !retry )) || { error 'Update options require the update command.'; return 2; }
         if [[ $action == info || $action == search || $action == list ]] && (( dry_run )); then error "$action is read-only."; return 2; fi
         for package in "${packages[@]}"; do
+            if [[ $action == install && $package == *.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee] && ( -z $manager || $manager == appimage ) ]]; then
+                local_images=1
+                continue
+            fi
             if ! package_id "$package" && ! [[ $package =~ ^[[:alnum:]][[:alnum:]\ ._+-]*[[:alnum:]]$ ]]; then
                 error "Invalid package name: $package"; return 2
             fi
@@ -1052,12 +1126,21 @@ main() {
     fi
 
     os=$(uname -s) || return 1
+    if (( local_images )) || [[ $action == install && $manager == appimage ]]; then
+        [[ $os == Linux && $EUID != 0 && $HOME == /* ]] || { error 'Install AppImages as a Linux login user.'; return 1; }
+        install_appimages "${packages[@]}"; return $?
+    fi
     case "$os" in
         Linux)
+            if [[ $EUID != 0 && $HOME == /* && $action != cleanup && $action != install ]]; then
+                for file in "$appimage_dir"/[[:alnum:]]*.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]; do
+                    if is_appimage "$file"; then appimages+=("$file"); fi
+                done
+            fi
             has apt-get || apt_cmd=apt
             installers=(apt dnf yum zypper pacman apk emerge aur flatpak snap brew nix)
             cleanup_order=(pacman apt dnf yum zypper)
-            update_order=(paru yay pacman apt snap flatpak dnf yum zypper emerge apk fwupdmgr gext) ;;
+            update_order=(paru yay pacman apt snap flatpak dnf yum zypper emerge apk fwupdmgr gext appimage) ;;
         Darwin)
             installers=(brew port mas nix)
             cleanup_order=()
@@ -1077,10 +1160,17 @@ main() {
             for candidate in paru yay; do
                 if available "$candidate"; then aur_helper=$candidate; break; fi
             done
+            if [[ $action == list || $action == remove || $manager == appimage ]]; then
+                installers+=(appimage)
+            fi
             # An explicitly selected helper keeps its native repo + AUR behavior.
             case "$manager" in paru|yay) installers+=("$manager") ;; esac
         fi
-        if [[ $action == list || $action == remove ]]; then
+        if [[ $action == list || $action == remove || $manager == appimage ]]; then
+            if [[ $action == info || $action == search ]]; then
+                for package in "${packages[@]}"; do manage_installed "$package" || return 1; done
+                return 0
+            fi
             manage_installed "${packages[@]}"; return $?
         fi
         if [[ -n $manager ]]; then
